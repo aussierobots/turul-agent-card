@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.26"
+version = "0.0.27"
 edition = "2024"
 authors = ["Nick Hortovanyi <nick@aussierobots.com.au>"]
 license = "Apache-2.0"
@@ -20,11 +20,11 @@ keywords = ["ai-catalog", "agent-card", "agent", "a2a", "mcp"]
 rust-version = "1.95"
 
 [workspace.dependencies]
-turul-ai-catalog = { path = "crates/turul-ai-catalog", version = "0.0.26" }
-turul-ai-catalog-client = { path = "crates/turul-ai-catalog-client", version = "0.0.26" }
-turul-ai-catalog-trust = { path = "crates/turul-ai-catalog-trust", version = "0.0.26" }
-turul-ai-catalog-storage = { path = "crates/turul-ai-catalog-storage", version = "0.0.26", default-features = false }
-turul-ai-catalog-tui = { path = "crates/turul-ai-catalog-tui", version = "0.0.26" }
+turul-ai-catalog = { path = "crates/turul-ai-catalog", version = "0.0.27" }
+turul-ai-catalog-client = { path = "crates/turul-ai-catalog-client", version = "0.0.27" }
+turul-ai-catalog-trust = { path = "crates/turul-ai-catalog-trust", version = "0.0.27" }
+turul-ai-catalog-storage = { path = "crates/turul-ai-catalog-storage", version = "0.0.27", default-features = false }
+turul-ai-catalog-tui = { path = "crates/turul-ai-catalog-tui", version = "0.0.27" }
 ratatui = "0.29.0"
 crossterm = "0.28.1"
 clap = { version = "4", features = ["derive", "env"] }

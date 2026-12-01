@@ -10,7 +10,9 @@ use turul_ai_catalog::identity::{ArtifactType, EntryIdentifier};
 use turul_ai_catalog::model::{ArtifactSource, CatalogEntry};
 use turul_ai_catalog::parse::parse;
 use turul_ai_catalog_client::{FetchError, FetchPolicy, Source, load};
-use turul_ai_catalog_trust::{IntegrityError, Unsupported, compute, verify_artifact};
+use turul_ai_catalog_trust::{
+    IntegrityError, Unsupported, check_artifact, compute, fetch_artifact, verify_artifact,
+};
 
 const EMPTY_SHA256: &str =
     "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -239,4 +241,44 @@ fn data_that_is_not_i_json_is_refused() {
         Err(IntegrityError::NotIJson { pointer }) => assert_eq!(pointer.to_string(), "/n"),
         other => panic!("{other:?}"),
     }
+}
+
+// verifying-artifact-integrity-1: the bytes a consumer opens are the bytes it checks. One
+// request gives both the body and, through check_artifact, the verdict verify_artifact gives.
+#[test]
+fn fetched_artifact_bytes_check_like_verify_artifact() {
+    let body = b"{\"name\":\"card\"}";
+    let good = compute("sha256", body).unwrap();
+    let wrong = compute("sha256", b"other").unwrap();
+    let server = Server::start(vec![Reply::ok("application/json", body)]);
+    let url = server.url("/card.json");
+    let fetched = fetch_artifact(&url_entry(&url, &good), None, &policy()).unwrap();
+    assert_eq!(fetched, body);
+    assert_eq!(server.log().len(), 1);
+    check_artifact(&url_entry(&url, &good), &fetched).unwrap();
+    assert!(is_mismatch(check_artifact(
+        &url_entry(&url, &wrong),
+        &fetched
+    )));
+    assert!(matches!(
+        check_artifact(&entry(ArtifactSource::Url(url), None), &fetched),
+        Err(IntegrityError::DigestMissing)
+    ));
+
+    // `data` opens as its JCS bytes, the bytes its digest is computed over.
+    let src = data(r#"{ "b": 1, "a": 2 }"#);
+    let fetched = fetch_artifact(&entry(src, None), None, &policy()).unwrap();
+    assert_eq!(fetched, br#"{"a":2,"b":1}"#);
+}
+
+// A missing digest is reported before any request.
+#[test]
+fn verify_artifact_checks_the_digest_before_fetching() {
+    let server = Server::start(vec![Reply::ok("application/json", b"{}")]);
+    let e = entry(ArtifactSource::Url(server.url("/a")), None);
+    assert!(matches!(
+        verify_artifact(&e, None, &policy()),
+        Err(IntegrityError::DigestMissing)
+    ));
+    assert!(server.log().is_empty());
 }

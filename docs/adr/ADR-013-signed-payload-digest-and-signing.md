@@ -33,7 +33,8 @@ Spec anchors implemented: #signed-payload-and-jws-construction (payload), #catal
   2. bytes: `ArtifactSource::Data(j)` → `j.to_canonical_vec()` (`NotIJson { pointer }` on refusal, #catalog-entry "Inline `data` MUST satisfy JCS's input requirements for artifact verification to succeed"); `ArtifactSource::Url(u)` → `client::resolve_reference(base, u)` (AMB-73; a relative `url` without a base is `Unresolvable`); a resolved URL with the `data` scheme is `Unsupported(Unsupported::DataUri)` with no request (AMB-81, AMB-313); otherwise `client::fetch(&url, policy)` (a refusal, including the 4 MiB ceiling and a disallowed address, is `Fetch(FetchError)`), and status ≠ 200 is `Status(u16)` (AMB-311). The body is used as delivered under `Accept-Encoding: identity` (AMB-11);
   3. `compute(algorithm of entry.digest, bytes)`; its hex differs from the entry's hex → `Mismatch { expected, actual }`.
   Only `entry.digest` is compared; `provenance[].sourceDigest`, attestation digests and `subject.digest` are never read here.
-- `base` is the containing `ResolvedCatalog` node's `base` (ADR-009): its fetched URL, `None` for a file. Retrieval by `url` exists only for this check; there is no general artifact pull (M3).
+- `digest::fetch_artifact(entry, base, policy) -> Result<Vec<u8>, IntegrityError>` is step 2 on its own: the one retrieval of artifact bytes, used by `verify_artifact`, `artifact_digest` (ADR-018) and the CLI `view` opener (ADR-011, M33). `digest::check_artifact(entry, bytes) -> Result<(), IntegrityError>` is steps 1 and 3 over given bytes. `verify_artifact` runs step 1 before any request, then `check_artifact(entry, &fetch_artifact(..)?)`, so a consumer that opens an artifact checks exactly the bytes it shows with one request.
+- `base` is the containing `ResolvedCatalog` node's `base` (ADR-009): its fetched URL, `None` for a file. Retrieval by `url` exists for this check and for showing an artifact the user opened (M33); there is no artifact pull or cache (M3).
 - `verify_artifact` is blocking (it calls `client::fetch`); rustdoc says so (§2 rules).
 
 ### 3. Signing (`sign` module)
@@ -67,6 +68,8 @@ Spec anchors implemented: #signed-payload-and-jws-construction (payload), #catal
 | Manifest payload bytes | `payload::manifest_payload` → crate-private `payload_of` → `Json::to_canonical_vec` | `manifest_payload`; `sign_manifest`; ADR-015 `verify_signature` |
 | Catalog payload bytes | `payload::catalog_payload` → `payload_of` | `catalog_payload`; `sign_catalog`; ADR-015 `verify_signature` |
 | Artifact digest string | `digest::compute` | `compute`; `verify_artifact` |
+| Artifact bytes | `digest::fetch_artifact` | `verify_artifact`, `artifact_digest`, CLI `view` |
+| Artifact integrity verdict over given bytes | `digest::check_artifact` | `verify_artifact`, CLI `view` |
 | Artifact integrity verdict | `digest::verify_artifact` (bytes through `client::fetch` / `Json::to_canonical_vec`, reference through `client::resolve_reference`) | itself; ADR-015 `entry_release_coverage` |
 | Stored `jws` (producer) | `sign::sign_manifest`, `sign::sign_catalog` → `sign_detached_es256` | themselves |
 | Signed subject | `Subject::for_entry` (ADR-006) | `sign_manifest` |
@@ -157,3 +160,4 @@ Agreements: payload member selection (`strip_signature` omits the same two immed
 | 2026-11-17 | M20 (ADR-003 AMB-94): a payload or `data` digest holds every finite number in its RFC 8785 form, so payloads from RFC 8785-conformant producers are reproduced; `NotIJson` is only a number that is not a finite double. RD-40 closed: its divergence row is deleted, because `canonicalize_for_signature` (`serde_jcs` 0.2) also writes integers through `f64`. The payload law excludes only documents with a number that is not a finite double. |
 | 2026-11-17 | Accepted: T1 and T2 test files exist and pass, the recorded schema digest matches, and no second payload, artifact-digest or signing path exists in the workspace. |
 | 2026-11-18 | ADR-018: trust `src/` may use `p256` and `rand_core` for key generation, the public JWK and PEM conversion; `crypto_boundary::direct_dependencies_are_only_the_named_crates` lists them. Signing still goes through `sign_detached_es256`. |
+| 2026-12-02 | M33: step 2 is public as `fetch_artifact` and steps 1 and 3 as `check_artifact`; `verify_artifact` is their composition, still checking the digest before any request. Pinned by `artifact_integrity::fetched_artifact_bytes_check_like_verify_artifact` and `artifact_integrity::verify_artifact_checks_the_digest_before_fetching`. |

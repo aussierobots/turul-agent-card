@@ -21,7 +21,10 @@ pub use did_web::{
     DidDocument, KeySelectionError, PublicJwk, ResolveError, accept_document, did_document,
     document_url, resolve, select_key,
 };
-pub use digest::{IntegrityError, Unsupported, artifact_digest, compute, verify_artifact};
+pub use digest::{
+    IntegrityError, Unsupported, artifact_digest, check_artifact, compute, fetch_artifact,
+    verify_artifact,
+};
 pub use endorse::{EndorseError, EndorseErrorKind, endorse_catalog, endorse_entry};
 pub use header::{
     DID_WEB_V1_FORBIDDEN_HEADERS, ES256, HeaderError, Kid, TYP_CATALOG, TYP_TRUST_MANIFEST,

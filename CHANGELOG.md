@@ -5,6 +5,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.0.27] - 2026-12-02
+
+### Added
+
+- `turul-ai-catalog view`: Enter on an entry opens its artifact (an agent card, a server card, inline `data`) and shows its text with whether it matches the entry's `digest`. Esc returns to the list. Nothing from the opened artifact changes the names, descriptions or versions the list shows.
+- `turul-ai-catalog-tui`: `Action::Open`, `Opened`, `Integrity`, `ViewState::selected` and `ViewState::show`. The crate still fetches nothing; the caller supplies the opener.
+- `turul-ai-catalog-trust`: `fetch_artifact` (an entry's artifact bytes, retrieved as every digest check retrieves them) and `check_artifact` (compare given bytes with the entry's digest). `verify_artifact` is now those two, so one request both shows and checks an artifact.
+
+### Changed
+
+- `turul_ai_catalog_tui::run` takes the opener as a second argument.
+- A document that cannot be read as an AI Catalog is reported as `not an AI Catalog: …`, with the location of the defect. Pointing a command at an agent card or other artifact also says how to check that artifact instead.
+
+### Verification
+
+- Opened against the live GPS Trust catalog: the sv-geometry agent card shows with its digest matching, and Esc returns to the list.
+
 ## [0.0.26] - 2026-11-18
 
 ### Added

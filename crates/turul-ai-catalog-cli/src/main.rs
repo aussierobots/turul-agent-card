@@ -10,10 +10,11 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use turul_ai_catalog::identity::{ArtifactType, EntryIdentifier, EntryKey};
 use turul_ai_catalog::model::ArtifactSource;
+use turul_ai_catalog::parse::ParseErrorKind;
 use turul_ai_catalog::validate::{Diagnostic, Severity};
 use turul_ai_catalog_client::{
-    Change, Child, Content, DisplayText, EntryInput, FetchPolicy, Filter, HostInput, LoadError,
-    ProduceError, ResolvedCatalog, Source, WellKnownHost, load, produce,
+    AcceptError, Change, Child, Content, DisplayText, EntryInput, FetchPolicy, Filter, HostInput,
+    LoadError, ProduceError, ResolvedCatalog, Source, WellKnownHost, load, produce,
 };
 use turul_ai_catalog_tui::RunError;
 
@@ -305,16 +306,34 @@ fn view(source: SourceArgs) -> u8 {
         Err(e) => return load_failed(&e),
     };
     let code = exit_code(&tree);
-    match turul_ai_catalog_tui::run(tree) {
+    match turul_ai_catalog_tui::run(tree, trust::open_artifact) {
         Ok(()) => code,
         Err(RunError::NotATerminal) => fail(&RunError::NotATerminal.to_string()),
         Err(e) => fail(&turul_ai_catalog::error::chain(&e)),
     }
 }
 
-/// Reports a load failure on stderr and returns the failure exit code.
+/// Reports a load failure on stderr and returns the failure exit code. A root that cannot be
+/// read as an AI Catalog is named as such, with the location of the defect.
 fn load_failed(e: &LoadError) -> u8 {
-    fail(&turul_ai_catalog::error::chain(&e))
+    let (LoadError::Parse(p) | LoadError::Accept(AcceptError::Parse(p))) = e else {
+        return fail(&turul_ai_catalog::error::chain(&e));
+    };
+    let at = p.pointer.to_string();
+    let at = if at.is_empty() {
+        String::new()
+    } else {
+        format!(" at {at}")
+    };
+    let code = fail(&format!("not an AI Catalog: {}{at}", p.kind));
+    if p.kind == ParseErrorKind::SpecVersionInvalid {
+        fail(
+            "this command reads AI Catalog documents only; to see an artifact such as an agent \
+             card checked against its entry's digest, open the catalog that lists it with \
+             `turul-ai-catalog view` and press Enter on the entry",
+        );
+    }
+    code
 }
 
 /// One rule for every command: 1 when any loaded catalog has an error diagnostic.

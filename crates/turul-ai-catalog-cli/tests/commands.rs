@@ -124,6 +124,33 @@ fn unparseable_file_exits_2() {
     assert!(!out.stderr.is_empty());
 }
 
+// #top-level-structure: a document without `specVersion` is not an AI Catalog. An artifact such
+// as an A2A agent card is named as not a catalog, with where to check it instead.
+#[test]
+fn a_document_that_is_not_a_catalog_is_named_as_such() {
+    let out = run_file(&["validate"], "agent-card.json");
+    assert_eq!(code(&out), 2);
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with("not an AI Catalog: specVersion is missing or not \"<major>.<minor>\""),
+        "{err}"
+    );
+    assert!(err.contains("turul-ai-catalog view"), "{err}");
+}
+
+// A defect below the root is located by its JSON Pointer.
+#[test]
+fn a_catalog_that_cannot_be_read_names_the_defect_and_its_location() {
+    let out = run_file(&["validate"], "entry-without-source.json");
+    assert_eq!(code(&out), 2);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        err.trim_end(),
+        "not an AI Catalog: entry has neither url nor data at /entries/0"
+    );
+}
+
 // #safe-fetching: the CLI exposes no switch that loosens Safe Fetching.
 #[test]
 fn url_refused_by_safe_fetching_exits_2() {

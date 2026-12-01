@@ -49,9 +49,9 @@ Crate structure, owning symbols and dependency direction are decided in ADRs und
 
 - `turul-ai-catalog`: the format and nothing else; no network or async. Owns `parse`, `validate`/`validate_at`, `to_canonical_vec`, `Timestamp`, `DigestValue`, the `resolve` display functions (ADR-002 to ADR-007).
 - `turul-ai-catalog-client`: consumer logic over the core. Owns `fetch`, `load`, `ResolvedCatalog`, `Filter` and `produce` (ADR-008, ADR-009, ADR-011).
-- `turul-ai-catalog-tui`: ratatui view over `ResolvedCatalog`. Owns `render`, `run` (ADR-011).
+- `turul-ai-catalog-tui`: ratatui view over `ResolvedCatalog`. Owns `render`, `run`; shows an artifact the caller's opener returns and fetches nothing (ADR-011).
 - `turul-ai-catalog-cli`: binary `turul-ai-catalog`: `validate`, `list`, `view`, `init`, `add`, `remove`, `store` (ADR-017), `verify`, and with feature `ssm` `key` and `sign` (ADR-018). Thin; no catalog logic (ADR-011).
-- `turul-ai-catalog-trust`: signing and verification as a library (`turul-jwt-validator`). Owns `sign_manifest`, `sign_catalog`, `verify_signature`, `verify_resolved` (ADR-012 to ADR-015), and the publisher tools `SigningKey::generate`, `did_document`, `artifact_digest`, `endorse_entry`/`endorse_catalog` and, with feature `ssm`, `ParameterKeyStore` (ADR-018).
+- `turul-ai-catalog-trust`: signing and verification as a library (`turul-jwt-validator`). Owns `sign_manifest`, `sign_catalog`, `verify_signature`, `verify_resolved` (ADR-012 to ADR-015), the one artifact retrieval and check `fetch_artifact`/`check_artifact`/`verify_artifact` (ADR-013), and the publisher tools `SigningKey::generate`, `did_document`, `artifact_digest`, `endorse_entry`/`endorse_catalog` and, with feature `ssm`, `ParameterKeyStore` (ADR-018).
 - `turul-ai-catalog-storage`: entry-level catalog storage. Owns `CatalogStore`, `EntryRecord`/`HostRecord` (the record gate), `CatalogId`, `RecordKey`, `Etag`, `assemble` and `import`; backends `in-memory` (default), `sqlite`, `postgres`, `dynamodb` as features (ADR-016).
 - `turul-ai-catalog-lambda`: serves the catalog assembled from a store at `/.well-known/ai-catalog.json`. Owns `ServedCatalog::assemble`, `SnapshotCache` and `handle` (ADR-010, ADR-016).
 

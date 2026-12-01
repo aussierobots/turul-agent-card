@@ -109,7 +109,40 @@ pub fn compute(algorithm: &str, bytes: &[u8]) -> Result<String, IntegrityError> 
     Ok(format!("{name}:{hex}"))
 }
 
-fn artifact_bytes(
+/// Returns the entry's artifact bytes, the representation every digest in this crate is computed
+/// over: its JCS `data`, or the body of `url` (resolved against `base`, the containing catalog's
+/// fetched URL) with status 200, requested without `Accept`.
+///
+/// Blocking: a `url` entry performs an HTTP request. Call through
+/// `tokio::task::spawn_blocking` from async code.
+///
+/// # Errors
+///
+/// - [`IntegrityError::NotIJson`] when inline `data` cannot be canonicalised.
+/// - [`IntegrityError::Unresolvable`] for a relative `url` without a `base`.
+/// - [`IntegrityError::Unsupported`] with [`Unsupported::DataUri`] for a `data:` URL.
+/// - [`IntegrityError::Fetch`] or [`IntegrityError::Status`] when retrieval fails or the
+///   response status is not 200.
+///
+/// # Examples
+///
+/// ```
+/// use turul_ai_catalog::identity::{ArtifactType, EntryIdentifier};
+/// use turul_ai_catalog::json::read;
+/// use turul_ai_catalog::model::{ArtifactSource, CatalogEntry};
+/// use turul_ai_catalog_client::FetchPolicy;
+/// use turul_ai_catalog_trust::fetch_artifact;
+///
+/// let entry = CatalogEntry::new(
+///     EntryIdentifier::new("urn:air:example.com:a2a:research"),
+///     ArtifactType::A2A_AGENT_CARD,
+///     ArtifactSource::Data(read(br#"{ "name" : "research" }"#)?),
+/// );
+/// let bytes = fetch_artifact(&entry, None, &FetchPolicy::default())?;
+/// assert_eq!(bytes, br#"{"name":"research"}"#);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn fetch_artifact(
     entry: &CatalogEntry,
     base: Option<&str>,
     policy: &FetchPolicy,
@@ -171,7 +204,7 @@ pub fn artifact_digest(
     base: Option<&str>,
     policy: &FetchPolicy,
 ) -> Result<String, IntegrityError> {
-    compute("sha256", &artifact_bytes(entry, base, policy)?)
+    compute("sha256", &fetch_artifact(entry, base, policy)?)
 }
 
 /// Compares `entry.digest` with the digest of the entry's artifact bytes: its JCS `data`, or
@@ -216,18 +249,61 @@ pub fn verify_artifact(
     base: Option<&str>,
     policy: &FetchPolicy,
 ) -> Result<(), IntegrityError> {
-    let text = entry
-        .digest
-        .as_deref()
-        .ok_or(IntegrityError::DigestMissing)?;
-    let digest = DigestValue::parse(text).map_err(|_| IntegrityError::DigestInvalid)?;
-    let bytes = artifact_bytes(entry, base, policy)?;
-    let name = text.split_once(':').map_or(text, |(n, _)| n);
-    let actual = compute(name, &bytes)?;
-    let expected = format!("{}:{}", name.to_ascii_lowercase(), digest.hex());
+    // The digest is checked before anything is fetched.
+    expected_digest(entry)?;
+    check_artifact(entry, &fetch_artifact(entry, base, policy)?)
+}
+
+/// Compares `entry.digest` with the digest of `bytes`, the artifact bytes as
+/// [`fetch_artifact`] returns them. Only `entry.digest` is read.
+///
+/// # Errors
+///
+/// - [`IntegrityError::DigestMissing`] or [`IntegrityError::DigestInvalid`] when the entry's
+///   digest is absent, or malformed or weaker than SHA-256.
+/// - [`IntegrityError::Unsupported`] for an unknown algorithm.
+/// - [`IntegrityError::Mismatch`] when the bytes do not hash to the digest.
+///
+/// # Examples
+///
+/// ```
+/// use turul_ai_catalog::identity::{ArtifactType, EntryIdentifier};
+/// use turul_ai_catalog::model::{ArtifactSource, CatalogEntry};
+/// use turul_ai_catalog_trust::{IntegrityError, check_artifact, compute};
+///
+/// let mut entry = CatalogEntry::new(
+///     EntryIdentifier::new("urn:air:example.com:a2a:research"),
+///     ArtifactType::A2A_AGENT_CARD,
+///     ArtifactSource::Url("https://agents.example.com/card.json".into()),
+/// );
+/// entry.digest = Some(compute("sha256", b"card")?);
+/// check_artifact(&entry, b"card")?;
+/// assert!(matches!(
+///     check_artifact(&entry, b"other"),
+///     Err(IntegrityError::Mismatch { .. })
+/// ));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn check_artifact(entry: &CatalogEntry, bytes: &[u8]) -> Result<(), IntegrityError> {
+    let (name, expected) = expected_digest(entry)?;
+    let actual = compute(name, bytes)?;
     if actual == expected {
         Ok(())
     } else {
         Err(IntegrityError::Mismatch { expected, actual })
     }
+}
+
+/// The entry digest's algorithm name as written, and the digest with that name lowercased.
+fn expected_digest(entry: &CatalogEntry) -> Result<(&str, String), IntegrityError> {
+    let text = entry
+        .digest
+        .as_deref()
+        .ok_or(IntegrityError::DigestMissing)?;
+    let digest = DigestValue::parse(text).map_err(|_| IntegrityError::DigestInvalid)?;
+    let name = text.split_once(':').map_or(text, |(n, _)| n);
+    Ok((
+        name,
+        format!("{}:{}", name.to_ascii_lowercase(), digest.hex()),
+    ))
 }

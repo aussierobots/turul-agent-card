@@ -1,7 +1,8 @@
 //! The `key`, `sign` and `verify` commands: arguments, key-store connection and printing. The
 //! key, the DID document, the artifact digest, the endorsement and the verification are the
 //! trust crate's `SigningKey`, `ParameterKeyStore`, `did_document`, `endorse_catalog`,
-//! `sign_catalog` and `verify`.
+//! `sign_catalog` and `verify`. Also the artifact opener `view` hands the terminal browser,
+//! over the trust crate's `fetch_artifact` and `check_artifact`.
 
 use std::io::{self, Write};
 use std::time::SystemTime;
@@ -11,13 +12,17 @@ use clap::Args;
 use clap::Subcommand;
 use turul_ai_catalog::identity::ArtifactType;
 use turul_ai_catalog::model::ArtifactSource;
-use turul_ai_catalog_client::{Child, DisplayText, FetchPolicy, ResolvedCatalog, load};
+use turul_ai_catalog_client::{Child, DisplayText, EntryRow, FetchPolicy, ResolvedCatalog, load};
 #[cfg(feature = "ssm")]
 use turul_ai_catalog_trust::{
     DidWebRoot, ParameterKeyStore, SignerParams, SigningKey, did_document, endorse_catalog,
     sign_catalog,
 };
-use turul_ai_catalog_trust::{Endorsement, SignatureOutcome, TrustPolicy, TrustReport, verify};
+use turul_ai_catalog_trust::{
+    Endorsement, IntegrityError, SignatureOutcome, TrustPolicy, TrustReport, check_artifact,
+    fetch_artifact, verify,
+};
+use turul_ai_catalog_tui::{Integrity, Opened};
 
 #[cfg(feature = "ssm")]
 use crate::diagnostic_line;
@@ -356,4 +361,72 @@ fn write_report(
         }
     }
     Ok(failures)
+}
+
+/// Retrieves the entry's artifact once, under the default fetch policy, and compares those bytes
+/// with the entry's digest.
+pub(crate) fn open_artifact(node: &ResolvedCatalog, row: &EntryRow) -> Opened {
+    let entry = &node.document.entries[row.index];
+    match fetch_artifact(entry, node.base.as_deref(), &FetchPolicy::default()) {
+        Err(e) => Opened::Failed(turul_ai_catalog::error::chain(&e)),
+        Ok(body) => {
+            let integrity = match check_artifact(entry, &body) {
+                Ok(()) => Integrity::Matches,
+                Err(IntegrityError::DigestMissing) => {
+                    Integrity::Unchecked(IntegrityError::DigestMissing.to_string())
+                }
+                Err(e) => Integrity::Failed(e.to_string()),
+            };
+            Opened::Artifact { body, integrity }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use turul_ai_catalog_client::{FetchPolicy, Source, load};
+    use turul_ai_catalog_tui::{Integrity, Opened};
+
+    use super::open_artifact;
+
+    // #verification-result: "Failure MUST NOT be treated as a verified endorsement." Only bytes
+    // that hash to the entry's digest are reported as matching.
+    #[test]
+    fn opening_maps_each_digest_outcome_to_its_own_status() {
+        let path: PathBuf = [
+            env!("CARGO_MANIFEST_DIR"),
+            "tests",
+            "fixtures",
+            "open-artifact.json",
+        ]
+        .iter()
+        .collect();
+        let tree = load(&Source::File(path), &FetchPolicy::default()).expect("fixture loads");
+        let opened: Vec<Opened> = tree.rows.iter().map(|r| open_artifact(&tree, r)).collect();
+        let body = br#"{"name":"a"}"#.to_vec();
+        assert_eq!(
+            opened[0],
+            Opened::Artifact {
+                body: body.clone(),
+                integrity: Integrity::Matches
+            }
+        );
+        assert_eq!(
+            opened[1],
+            Opened::Artifact {
+                body,
+                integrity: Integrity::Unchecked("entry has no digest".into())
+            }
+        );
+        assert!(matches!(
+            &opened[2],
+            Opened::Artifact { integrity: Integrity::Failed(why), .. } if why.starts_with("digest mismatch")
+        ));
+        assert!(
+            matches!(&opened[3], Opened::Failed(_)),
+            "a relative url from a file root"
+        );
+    }
 }

@@ -9,7 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Paragraph, Wrap};
 use turul_ai_catalog::canonical::CanonicalError;
 use turul_ai_catalog::model::ArtifactSource;
 use turul_ai_catalog_client::{Child, DisplayText, EntryRow, ResolvedCatalog, SkipReason};
@@ -24,12 +24,44 @@ pub enum Action {
     Continue,
     /// End the session.
     Quit,
+    /// Open the selected entry's artifact: the session retrieves it and passes the result to
+    /// [`ViewState::show`].
+    Open,
 }
 
-/// Holds the selection over every entry row of the tree, in the order [`render`] draws them.
+/// How an opened artifact's bytes compare with its entry's `digest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Integrity {
+    /// The bytes hash to the entry's digest.
+    Matches,
+    /// The bytes were not compared; carries why (for example, the entry has no digest).
+    Unchecked(String),
+    /// The comparison failed; carries why (for example, a digest mismatch).
+    Failed(String),
+}
+
+/// The result of opening an entry's artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Opened {
+    /// The artifact bytes and how they compare with the entry's digest.
+    Artifact {
+        /// The bytes as retrieved.
+        body: Vec<u8>,
+        /// The digest comparison.
+        integrity: Integrity,
+    },
+    /// The artifact could not be retrieved; carries why.
+    Failed(String),
+}
+
+/// Holds the selection over every entry row of the tree, in the order [`render`] draws them,
+/// and the artifact shown in place of the list, if any.
 #[derive(Clone, Debug, Default)]
 pub struct ViewState {
     selected: usize,
+    opened: Option<(Opened, u16)>,
 }
 
 impl ViewState {
@@ -40,13 +72,30 @@ impl ViewState {
 
     /// Applies a key press and returns what the session does next.
     ///
-    /// Up/Down and `k`/`j` move the selection within bounds; `q`, Esc and Ctrl-C quit; every
-    /// other key changes nothing.
+    /// In the list, Up/Down and `k`/`j` move the selection within bounds, Enter gives
+    /// [`Action::Open`] when there is an entry, and `q`, Esc and Ctrl-C quit. While an artifact is
+    /// shown, Up/Down and `k`/`j` scroll it, Esc returns to the list, and `q` and Ctrl-C quit.
+    /// Every other key changes nothing.
     pub fn on_key(&mut self, key: KeyEvent, catalog: &ResolvedCatalog) -> Action {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
         }
+        if let Some((opened, scroll)) = &mut self.opened {
+            match key.code {
+                KeyCode::Char('q') => return Action::Quit,
+                KeyCode::Esc => self.opened = None,
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let last = u16::try_from(body_lines(opened).len().saturating_sub(1))
+                        .unwrap_or(u16::MAX);
+                    *scroll = (*scroll + 1).min(last);
+                }
+                _ => {}
+            }
+            return Action::Continue;
+        }
         match key.code {
+            KeyCode::Enter if count_rows(catalog) > 0 => Action::Open,
             KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
             KeyCode::Up | KeyCode::Char('k') => {
                 self.selected = self.selected.saturating_sub(1);
@@ -60,6 +109,73 @@ impl ViewState {
             _ => Action::Continue,
         }
     }
+
+    /// Returns the selected entry row and the catalog node that holds it.
+    pub fn selected<'a>(
+        &self,
+        catalog: &'a ResolvedCatalog,
+    ) -> Option<(&'a ResolvedCatalog, &'a EntryRow)> {
+        nth_row(catalog, &mut self.selected.clone())
+    }
+
+    /// Shows `opened` in place of the list, scrolled to its top, until Esc.
+    pub fn show(&mut self, opened: Opened) {
+        self.opened = Some((opened, 0));
+    }
+}
+
+fn nth_row<'a>(
+    node: &'a ResolvedCatalog,
+    n: &mut usize,
+) -> Option<(&'a ResolvedCatalog, &'a EntryRow)> {
+    if let Some(row) = node.rows.get(*n) {
+        return Some((node, row));
+    }
+    *n -= node.rows.len();
+    node.children.iter().find_map(|nested| match &nested.child {
+        Child::Catalog(c) => nth_row(c, n),
+        _ => None,
+    })
+}
+
+/// The artifact body as display lines: UTF-8 (invalid sequences as U+FFFD), split at line
+/// breaks, each line through `DisplayText`.
+fn body_lines(opened: &Opened) -> Vec<String> {
+    match opened {
+        Opened::Artifact { body, .. } => String::from_utf8_lossy(body).lines().map(shown).collect(),
+        Opened::Failed(_) => Vec::new(),
+    }
+}
+
+fn artifact_lines(
+    selected: Option<(&ResolvedCatalog, &EntryRow)>,
+    opened: &Opened,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if let Some((node, row)) = selected {
+        let entry = &node.document.entries[row.index];
+        lines.push(Line::raw(format!(
+            "identifier: {}",
+            shown(entry.identifier.as_str())
+        )));
+        if let ArtifactSource::Url(u) = &entry.source {
+            lines.push(Line::raw(format!("url: {}", shown(u))));
+        }
+    }
+    lines.push(Line::styled(
+        match opened {
+            Opened::Artifact { integrity, .. } => match integrity {
+                Integrity::Matches => "digest matches (source not authenticated)".to_string(),
+                Integrity::Unchecked(why) => format!("digest not checked: {}", shown(why)),
+                Integrity::Failed(why) => format!("digest check failed: {}", shown(why)),
+            },
+            Opened::Failed(why) => format!("not opened: {}", shown(why)),
+        },
+        Style::new().add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::raw(String::new()));
+    lines.extend(body_lines(opened).into_iter().map(Line::raw));
+    lines
 }
 
 fn count_rows(node: &ResolvedCatalog) -> usize {
@@ -198,10 +314,32 @@ fn detail_lines(node: &ResolvedCatalog, row: &EntryRow) -> Vec<Line<'static>> {
     lines
 }
 
-/// Draws the whole tree and the selected entry's detail into `frame`.
+/// Draws the whole tree and the selected entry's detail into `frame`, or, while an artifact is
+/// shown, that artifact: the entry's identifier and `url`, how it compares with the digest, and
+/// its text.
 ///
 /// Reads only its arguments: the same catalog and state always draw the same buffer.
 pub fn render(catalog: &ResolvedCatalog, state: &ViewState, frame: &mut Frame) {
+    if let Some((opened, scroll)) = &state.opened {
+        let mut lines = artifact_lines(state.selected(catalog), opened);
+        // The header lines stay; the scroll moves the body.
+        let header = lines.len() - body_lines(opened).len();
+        let body = lines.split_off(header);
+        let [head_area, body_area] = Layout::vertical([
+            Constraint::Length(u16::try_from(header).unwrap_or(u16::MAX)),
+            Constraint::Min(1),
+        ])
+        .areas(frame.area());
+        frame.render_widget(Paragraph::new(lines), head_area);
+        frame.render_widget(
+            Paragraph::new(body)
+                .wrap(Wrap { trim: false })
+                .scroll((*scroll, 0))
+                .block(Block::bordered().title("artifact (Esc: back)")),
+            body_area,
+        );
+        return;
+    }
     let mut out = Drawn {
         lines: Vec::new(),
         selected_line: 0,
@@ -261,18 +399,22 @@ impl From<io::Error> for RunError {
     }
 }
 
-/// Shows the catalog until a quit key, then restores the terminal.
+/// Shows the catalog until a quit key, then restores the terminal. On Enter, `open` retrieves
+/// the selected entry's artifact and its result is shown until Esc.
 ///
 /// # Errors
 ///
 /// Returns [`RunError::NotATerminal`], before touching the terminal, unless stdin and stdout are
 /// both terminals. Returns [`RunError::Io`] if reading events or drawing fails.
-pub fn run(catalog: ResolvedCatalog) -> Result<(), RunError> {
+pub fn run(
+    catalog: ResolvedCatalog,
+    open: impl FnMut(&ResolvedCatalog, &EntryRow) -> Opened,
+) -> Result<(), RunError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(RunError::NotATerminal);
     }
     let mut terminal = ratatui::init();
-    let result = session(&mut terminal, &catalog);
+    let result = session(&mut terminal, &catalog, open);
     ratatui::restore();
     result
 }
@@ -280,15 +422,23 @@ pub fn run(catalog: ResolvedCatalog) -> Result<(), RunError> {
 fn session(
     terminal: &mut ratatui::DefaultTerminal,
     catalog: &ResolvedCatalog,
+    mut open: impl FnMut(&ResolvedCatalog, &EntryRow) -> Opened,
 ) -> Result<(), RunError> {
     let mut state = ViewState::new();
     loop {
         terminal.draw(|f| render(catalog, &state, f))?;
         if let Event::Key(key) = crossterm::event::read()?
             && key.kind == KeyEventKind::Press
-            && state.on_key(key, catalog) == Action::Quit
         {
-            return Ok(());
+            match state.on_key(key, catalog) {
+                Action::Quit => return Ok(()),
+                Action::Open => {
+                    if let Some((node, row)) = state.selected(catalog) {
+                        state.show(open(node, row));
+                    }
+                }
+                Action::Continue => {}
+            }
         }
     }
 }

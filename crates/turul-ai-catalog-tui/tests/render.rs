@@ -13,7 +13,7 @@ use turul_ai_catalog::resolve;
 use turul_ai_catalog_client::{
     Child, DisplayText, FetchPolicy, LoadWarning, Nested, ResolvedCatalog, SkipReason, Source, load,
 };
-use turul_ai_catalog_tui::{Action, ViewState, render};
+use turul_ai_catalog_tui::{Action, Integrity, Opened, ViewState, render};
 
 const WIDTH: u16 = 220;
 const HEIGHT: u16 = 80;
@@ -350,7 +350,6 @@ fn selection_moves_with_arrow_and_vi_keys_and_stays_in_bounds() {
     // Any other key gives Continue and changes nothing.
     let before = draw(&cat, &s);
     for code in [
-        KeyCode::Enter,
         KeyCode::Left,
         KeyCode::Right,
         KeyCode::Tab,
@@ -389,4 +388,161 @@ fn quit_keys_end_the_session() {
         ),
         Action::Quit
     ));
+}
+
+fn artifact(body: &[u8], integrity: Integrity) -> Opened {
+    Opened::Artifact {
+        body: body.to_vec(),
+        integrity,
+    }
+}
+
+// Enter asks the session to open the selected entry; the selection names the entry it opens.
+#[test]
+fn enter_opens_the_selected_entry() {
+    let cat = load_fixture("ai-catalog.json");
+    for i in 0..3 {
+        let mut s = select(&cat, i);
+        assert!(matches!(s.on_key(key(KeyCode::Enter), &cat), Action::Open));
+        let (node, row) = s.selected(&cat).expect("an entry is selected");
+        assert_eq!(row.index, i);
+        assert!(std::ptr::eq(node, &cat));
+    }
+}
+
+// The selection walks nested catalogs in the order the list draws them.
+#[test]
+fn selection_reaches_rows_of_nested_catalogs() {
+    let mut cat = load_fixture("ai-catalog.json");
+    let child = load_fixture("data-values.json");
+    let outer = cat.rows.len();
+    cat.children.push(Nested {
+        entry: 0,
+        child: Child::Catalog(Box::new(child)),
+    });
+    let s = select(&cat, outer);
+    let (node, row) = s.selected(&cat).expect("the nested row is selected");
+    assert!(!std::ptr::eq(node, &cat));
+    assert_eq!(row.index, 0);
+}
+
+// #embedded-content-safety: the retrieved artifact is untrusted text, shown line by line
+// through DisplayText, never interpreted.
+#[test]
+fn an_opened_artifact_is_shown_as_display_text() {
+    let cat = load_fixture("ai-catalog.json");
+    let mut s = ViewState::new();
+    s.show(artifact(
+        b"{\"name\":\"card\x1b]52;c;eA==\x07\"}\nsecond line\r\n<script>x</script>",
+        Integrity::Matches,
+    ));
+    let lines = draw(&cat, &s);
+    no_control_cell(&lines);
+    let all = text(&lines);
+    assert!(all.contains("digest matches (source not authenticated)"));
+    assert!(all.contains(cat.document.entries[0].identifier.as_str()));
+    assert!(all.contains("card\u{FFFD}]52;c;eA==\u{FFFD}"));
+    assert!(all.contains("second line"));
+    assert!(all.contains("<script>x</script>"));
+    let desc = cat.document.entries[0].description.clone().unwrap();
+    assert!(
+        !all.contains(&desc),
+        "the list is replaced while an artifact is shown"
+    );
+}
+
+// #verification-result: "Failure MUST NOT be treated as a verified endorsement. Consumers MAY
+// retain or display unverified content."
+#[test]
+fn an_artifact_that_fails_or_skips_the_digest_check_is_never_shown_as_matching() {
+    let cat = load_fixture("ai-catalog.json");
+    for (integrity, label) in [
+        (
+            Integrity::Failed("digest mismatch: expected sha256:aa, got sha256:bb".into()),
+            "digest check failed: digest mismatch: expected sha256:aa, got sha256:bb",
+        ),
+        (
+            Integrity::Unchecked("entry has no digest".into()),
+            "digest not checked: entry has no digest",
+        ),
+    ] {
+        let mut s = ViewState::new();
+        s.show(artifact(b"body text", integrity));
+        let all = text(&draw(&cat, &s));
+        assert!(all.contains(label), "{label}");
+        assert!(all.contains("body text"));
+        assert!(!all.contains("digest matches"));
+    }
+}
+
+#[test]
+fn an_artifact_that_could_not_be_retrieved_is_named_not_shown() {
+    let cat = load_fixture("ai-catalog.json");
+    let mut s = ViewState::new();
+    s.show(Opened::Failed(
+        "artifact response status 404\u{1b}[2J".into(),
+    ));
+    let lines = draw(&cat, &s);
+    no_control_cell(&lines);
+    assert!(text(&lines).contains("not opened: artifact response status 404\u{FFFD}[2J"));
+}
+
+// Esc returns from the artifact to the list as it was; q and Ctrl-C still quit.
+#[test]
+fn esc_returns_from_an_artifact_to_the_list() {
+    let cat = load_fixture("ai-catalog.json");
+    let mut s = select(&cat, 1);
+    let list = draw(&cat, &s);
+    // #resolving-an-artifact-s-display-name: the opened artifact names, describes and versions
+    // itself differently, and none of it reaches the list or the entry pane.
+    s.show(artifact(
+        br#"{"name":"opened-name","description":"opened-description","version":"9.9.9"}"#,
+        Integrity::Matches,
+    ));
+    assert_ne!(draw(&cat, &s), list);
+    assert!(matches!(
+        s.on_key(key(KeyCode::Esc), &cat),
+        Action::Continue
+    ));
+    assert_eq!(draw(&cat, &s), list);
+
+    s.show(artifact(b"body", Integrity::Matches));
+    assert!(matches!(
+        s.on_key(key(KeyCode::Char('q')), &cat),
+        Action::Quit
+    ));
+    assert!(matches!(
+        s.on_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &cat
+        ),
+        Action::Quit
+    ));
+}
+
+// While an artifact is shown, Up/Down and k/j scroll it within bounds and leave the selection.
+#[test]
+fn keys_scroll_an_opened_artifact() {
+    let cat = load_fixture("ai-catalog.json");
+    let body: String = (0..200).map(|i| format!("line-{i:03}\n")).collect();
+    let mut s = ViewState::new();
+    s.show(artifact(body.as_bytes(), Integrity::Matches));
+    assert!(text(&draw(&cat, &s)).contains("line-000"));
+    press(&mut s, &cat, KeyCode::Down, 5);
+    press(&mut s, &cat, KeyCode::Char('j'), 5);
+    let all = text(&draw(&cat, &s));
+    assert!(!all.contains("line-009") && all.contains("line-010"));
+    press(&mut s, &cat, KeyCode::Up, 3);
+    press(&mut s, &cat, KeyCode::Char('k'), 2);
+    assert!(text(&draw(&cat, &s)).contains("line-005"));
+    press(&mut s, &cat, KeyCode::Down, 1000);
+    assert!(text(&draw(&cat, &s)).contains("line-199"));
+    press(&mut s, &cat, KeyCode::Up, 1000);
+    assert!(text(&draw(&cat, &s)).contains("line-000"));
+    assert!(matches!(
+        s.on_key(key(KeyCode::Enter), &cat),
+        Action::Continue
+    ));
+    s.on_key(key(KeyCode::Esc), &cat);
+    assert_eq!(s.selected(&cat).map(|(_, r)| r.index), Some(0));
 }
