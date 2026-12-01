@@ -12,7 +12,8 @@ use support::world::{
 };
 use turul_ai_catalog::model::{CatalogEntry, TrustManifest};
 use turul_ai_catalog_trust::{
-    Endorsement, SignError, endorse_catalog, endorse_entry, verify_resolved,
+    DidWebRoot, Endorsement, SignError, endorse_catalog, endorse_entry, verify_entry_resolved,
+    verify_resolved,
 };
 
 const OTHER: &str = "did:web:other.example";
@@ -309,4 +310,26 @@ fn a_changed_entry_drops_the_catalog_signature() {
     )
     .unwrap();
     assert_eq!(bytes(&again), bytes(&resigned));
+}
+
+// The signer of the strongest endorsement is named with it: the publisher's own manifest gives
+// Publisher, another contributor's gives Contributor, and an unsigned entry gives nothing.
+#[test]
+fn endorsing_signer_names_the_signer_of_the_strongest_endorsement() {
+    let publisher = endorse_entry(entry(), &params(SIGNER, ISSUED, None), &key()).unwrap();
+    let report = verify_entry_resolved(&publisher, None, &docs(&[SIGNER]), &world::policy(), at(0));
+    let (signer, level) = report.endorsing_signer().expect("endorsed");
+    assert_eq!(signer, &DidWebRoot::parse(SIGNER).unwrap());
+    assert_eq!(level, Endorsement::Publisher);
+
+    let other = endorse_entry(entry(), &params(OTHER, ISSUED, None), &key()).unwrap();
+    let report = verify_entry_resolved(&other, None, &docs(&[OTHER]), &world::policy(), at(0));
+    let (signer, level) = report.endorsing_signer().expect("endorsed");
+    assert_eq!(signer, &DidWebRoot::parse(OTHER).unwrap());
+    assert_eq!(level, Endorsement::Contributor);
+
+    let mut unsigned = entry();
+    unsigned.trust_manifests = None;
+    let report = verify_entry_resolved(&unsigned, None, &docs(&[SIGNER]), &world::policy(), at(0));
+    assert!(report.endorsing_signer().is_none());
 }

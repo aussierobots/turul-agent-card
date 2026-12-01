@@ -180,6 +180,22 @@ impl EntryReport<'_> {
             Endorsement::None
         }
     }
+
+    /// Returns the signer of a manifest that carries the entry's strongest endorsement, with that
+    /// endorsement, or `None` when nothing may be relied on.
+    pub fn endorsing_signer(&self) -> Option<(&DidWebRoot, Endorsement)> {
+        let best = self.endorsement();
+        if best == Endorsement::None {
+            return None;
+        }
+        self.manifests
+            .iter()
+            .filter(|m| m.endorsement() == best)
+            .find_map(|m| match &m.signature {
+                SignatureOutcome::Accepted(accepted) => Some((&accepted.signer, best)),
+                _ => None,
+            })
+    }
 }
 
 /// One catalog node's outcomes.

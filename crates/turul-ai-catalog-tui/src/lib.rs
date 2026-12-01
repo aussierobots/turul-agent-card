@@ -46,6 +46,23 @@ pub enum Integrity {
     Failed(String),
 }
 
+/// What the entry's trust manifests came to when the artifact was opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Signature {
+    /// The entry has no trust manifest.
+    Unsigned,
+    /// An accepted signature covers the entry release: its identifier, type, version and digest.
+    Endorsed {
+        /// The signer's DID.
+        signer: String,
+        /// Whether the signer is the entry's `urn:air` publisher.
+        publisher: bool,
+    },
+    /// No signature can be relied on; carries why.
+    NotRelied(String),
+}
+
 /// The result of opening an entry's artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -56,6 +73,8 @@ pub enum Opened {
         body: Vec<u8>,
         /// The digest comparison.
         integrity: Integrity,
+        /// What the entry's trust manifests came to.
+        signature: Signature,
     },
     /// The artifact could not be retrieved; carries why.
     Failed(String),
@@ -276,16 +295,51 @@ fn artifact_header(
             lines.push(Line::raw(format!("url: {}", shown(u))));
         }
     }
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let Opened::Artifact {
+        integrity,
+        signature,
+        ..
+    } = opened
+    else {
+        if let Opened::Failed(why) = opened {
+            lines.push(Line::styled(format!("not opened: {}", shown(why)), bold));
+        }
+        return lines;
+    };
+    // A signature is relied on only for the bytes shown: they must match the digest it covers.
+    let endorsed = match (integrity, signature) {
+        (Integrity::Matches, Signature::Endorsed { signer, publisher }) => {
+            Some((signer, *publisher))
+        }
+        _ => None,
+    };
     lines.push(Line::styled(
-        match opened {
-            Opened::Artifact { integrity, .. } => match integrity {
-                Integrity::Matches => "digest matches (source not authenticated)".to_string(),
-                Integrity::Unchecked(why) => format!("digest not checked: {}", shown(why)),
-                Integrity::Failed(why) => format!("digest check failed: {}", shown(why)),
-            },
-            Opened::Failed(why) => format!("not opened: {}", shown(why)),
+        match integrity {
+            Integrity::Matches if endorsed.is_some() => "digest matches".to_string(),
+            Integrity::Matches => "digest matches (source not authenticated)".to_string(),
+            Integrity::Unchecked(why) => format!("digest not checked: {}", shown(why)),
+            Integrity::Failed(why) => format!("digest check failed: {}", shown(why)),
         },
-        Style::new().add_modifier(Modifier::BOLD),
+        bold,
+    ));
+    lines.push(Line::styled(
+        match (endorsed, signature) {
+            (Some((signer, true)), _) => {
+                format!("signed by {}, the entry's publisher", shown(signer))
+            }
+            (Some((signer, false)), _) => {
+                format!("signed by {}, not the entry's publisher", shown(signer))
+            }
+            (None, Signature::Endorsed { .. }) => {
+                "signature not relied on: the artifact shown does not match the digest".to_string()
+            }
+            (None, Signature::NotRelied(why)) => {
+                format!("signature not relied on: {}", shown(why))
+            }
+            (None, _) => "not signed".to_string(),
+        },
+        bold,
     ));
     lines
 }

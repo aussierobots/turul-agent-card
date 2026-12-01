@@ -5,6 +5,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.0.29] - 2026-12-02
+
+### Added
+
+- `turul-ai-catalog view`: an opened artifact now shows who signed it. The entry's trust manifests are verified when you open it, and the view says `signed by <DID>, the entry's publisher` (or `not the entry's publisher`), `not signed`, or why no signature can be relied on. A signature is named only when the bytes shown match the digest it covers; then the digest line no longer says `(source not authenticated)`.
+- `turul-ai-catalog-trust`: `EntryReport::endorsing_signer`, the signer of the entry's strongest endorsement.
+- `turul-ai-catalog-tui`: `Signature`, carried in `Opened::Artifact`.
+
+### Changed
+
+- `turul_ai_catalog_tui::Opened::Artifact` has a `signature` field.
+
+### Compatibility
+
+- Code that builds `Opened::Artifact` (an opener passed to `turul_ai_catalog_tui::run`) must now supply `signature`; an opener that does not verify signatures can pass `Signature::Unsigned`.
+
+### Verification
+
+- Opened live: gps-trust-user shows `signed by did:web:aussierobots.com.au, the entry's publisher`; the parent catalog's entry for the GPS Trust catalog, which has no digest or manifest, shows `not signed`.
+
 ## [0.0.28] - 2026-12-02
 
 ### Changed

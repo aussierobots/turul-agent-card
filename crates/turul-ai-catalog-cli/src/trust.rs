@@ -13,16 +13,16 @@ use clap::Subcommand;
 use turul_ai_catalog::identity::ArtifactType;
 use turul_ai_catalog::model::ArtifactSource;
 use turul_ai_catalog_client::{Child, DisplayText, EntryRow, FetchPolicy, ResolvedCatalog, load};
+use turul_ai_catalog_trust::{
+    Coverage, CoverageGap, Endorsement, EntryReport, IntegrityError, SignatureOutcome, TrustPolicy,
+    TrustReport, check_artifact, fetch_artifact, verify, verify_entry,
+};
 #[cfg(feature = "ssm")]
 use turul_ai_catalog_trust::{
     DidWebRoot, ParameterKeyStore, SignerParams, SigningKey, did_document, endorse_catalog,
     sign_catalog,
 };
-use turul_ai_catalog_trust::{
-    Endorsement, IntegrityError, SignatureOutcome, TrustPolicy, TrustReport, check_artifact,
-    fetch_artifact, verify,
-};
-use turul_ai_catalog_tui::{Integrity, Opened};
+use turul_ai_catalog_tui::{Integrity, Opened, Signature};
 
 #[cfg(feature = "ssm")]
 use crate::diagnostic_line;
@@ -363,8 +363,8 @@ fn write_report(
     Ok(failures)
 }
 
-/// Retrieves the entry's artifact once, under the default fetch policy, and compares those bytes
-/// with the entry's digest.
+/// Retrieves the entry's artifact once, under the default fetch policy, compares those bytes
+/// with the entry's digest, and verifies the entry's trust manifests as `verify` does.
 pub(crate) fn open_artifact(node: &ResolvedCatalog, row: &EntryRow) -> Opened {
     let entry = &node.document.entries[row.index];
     match fetch_artifact(entry, node.base.as_deref(), &FetchPolicy::default()) {
@@ -377,19 +377,64 @@ pub(crate) fn open_artifact(node: &ResolvedCatalog, row: &EntryRow) -> Opened {
                 }
                 Err(e) => Integrity::Failed(e.to_string()),
             };
-            Opened::Artifact { body, integrity }
+            let report = verify_entry(
+                entry,
+                node.base.as_deref(),
+                &TrustPolicy::default(),
+                SystemTime::now(),
+            );
+            Opened::Artifact {
+                body,
+                integrity,
+                signature: signature_status(&report),
+            }
         }
     }
+}
+
+/// The strongest endorsement of the entry and its signer, or why none can be relied on.
+fn signature_status(report: &EntryReport<'_>) -> Signature {
+    if report.manifests.is_empty() {
+        return Signature::Unsigned;
+    }
+    if let Some((signer, endorsement)) = report.endorsing_signer() {
+        return Signature::Endorsed {
+            signer: signer.as_str().to_string(),
+            publisher: endorsement == Endorsement::Publisher,
+        };
+    }
+    let why = report
+        .manifests
+        .iter()
+        .find_map(|m| match (&m.signature, &m.coverage) {
+            (SignatureOutcome::Rejected(reason), _) => {
+                Some(format!("signature rejected: {reason}"))
+            }
+            (_, Some(Coverage::Uncovered(gap))) => Some(match gap {
+                CoverageGap::SubjectMismatch => "its subject is not this entry".to_string(),
+                CoverageGap::Integrity(e) => format!("the artifact it covers: {e}"),
+                _ => "it does not cover this entry".to_string(),
+            }),
+            _ => None,
+        })
+        .unwrap_or_else(|| "no accepted signature".to_string());
+    Signature::NotRelied(why)
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use turul_ai_catalog_client::{FetchPolicy, Source, load};
-    use turul_ai_catalog_tui::{Integrity, Opened};
+    use std::time::SystemTime;
 
-    use super::open_artifact;
+    use turul_ai_catalog_client::{FetchPolicy, Fetched, Source, load};
+    use turul_ai_catalog_trust::{
+        DidDocuments, DidWebRoot, SignerParams, SigningKey, TrustPolicy, accept_document,
+        did_document, endorse_entry, verify_entry_resolved,
+    };
+    use turul_ai_catalog_tui::{Integrity, Opened, Signature};
+
+    use super::{open_artifact, signature_status};
 
     // #verification-result: "Failure MUST NOT be treated as a verified endorsement." Only bytes
     // that hash to the entry's digest are reported as matching.
@@ -410,14 +455,16 @@ mod tests {
             opened[0],
             Opened::Artifact {
                 body: body.clone(),
-                integrity: Integrity::Matches
+                integrity: Integrity::Matches,
+                signature: Signature::Unsigned,
             }
         );
         assert_eq!(
             opened[1],
             Opened::Artifact {
                 body,
-                integrity: Integrity::Unchecked("entry has no digest".into())
+                integrity: Integrity::Unchecked("entry has no digest".into()),
+                signature: Signature::Unsigned,
             }
         );
         assert!(matches!(
@@ -427,6 +474,87 @@ mod tests {
         assert!(
             matches!(&opened[3], Opened::Failed(_)),
             "a relative url from a file root"
+        );
+        // A manifest whose JWS header is not JSON is rejected before any DID document is fetched.
+        assert!(matches!(
+            &opened[4],
+            Opened::Artifact { integrity: Integrity::Matches, signature: Signature::NotRelied(why), .. }
+                if why == "signature rejected: protected header refused"
+        ));
+    }
+
+    // #level-3-trusted-catalog, #entry-release-coverage: the publisher's covering signature is
+    // Endorsed with `publisher`, another contributor's without it, and a manifest whose subject no
+    // longer binds the entry is not relied on.
+    #[test]
+    fn signature_status_names_the_endorsing_signer_or_why_none() {
+        let path: PathBuf = [
+            env!("CARGO_MANIFEST_DIR"),
+            "tests",
+            "fixtures",
+            "open-artifact.json",
+        ]
+        .iter()
+        .collect();
+        let tree = load(&Source::File(path), &FetchPolicy::default()).expect("fixture loads");
+        let key = SigningKey::generate();
+        let jwk = key.public_jwk().expect("public key");
+        let mut docs = DidDocuments::new();
+        let signed = |did: &str| {
+            let signer = DidWebRoot::parse(did).expect("root did:web");
+            let params = SignerParams {
+                signer: signer.clone(),
+                key_fragment: "key-1".into(),
+                issued_at: "2026-09-12T10:00:00Z".into(),
+                expires_at: None,
+            };
+            // Entry 0 is inline `data` whose digest matches.
+            let entry =
+                endorse_entry(tree.document.entries[0].clone(), &params, &key).expect("endorsed");
+            (signer, entry)
+        };
+        let status = |entry: &turul_ai_catalog::model::CatalogEntry, docs: &DidDocuments| {
+            let report = verify_entry_resolved(
+                entry,
+                None,
+                docs,
+                &TrustPolicy::default(),
+                SystemTime::now(),
+            );
+            signature_status(&report)
+        };
+        for did in ["did:web:example.com", "did:web:other.example"] {
+            let signer = DidWebRoot::parse(did).expect("root did:web");
+            let document = did_document(&signer, "key-1", &jwk).expect("document");
+            let fetched = Fetched::new(
+                200,
+                Some("application/did+json".into()),
+                document.to_canonical_vec().expect("bytes"),
+            );
+            docs.insert(signer.clone(), accept_document(&fetched, &signer));
+        }
+
+        let (_, publisher) = signed("did:web:example.com");
+        assert_eq!(
+            status(&publisher, &docs),
+            Signature::Endorsed {
+                signer: "did:web:example.com".into(),
+                publisher: true
+            }
+        );
+        let (_, contributor) = signed("did:web:other.example");
+        assert_eq!(
+            status(&contributor, &docs),
+            Signature::Endorsed {
+                signer: "did:web:other.example".into(),
+                publisher: false
+            }
+        );
+        let (_, mut moved) = signed("did:web:example.com");
+        moved.version = Some("2.0.0".into());
+        assert_eq!(
+            status(&moved, &docs),
+            Signature::NotRelied("its subject is not this entry".into())
         );
     }
 }

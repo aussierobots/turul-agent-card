@@ -13,7 +13,7 @@ use turul_ai_catalog::resolve;
 use turul_ai_catalog_client::{
     Child, DisplayText, FetchPolicy, LoadWarning, Nested, ResolvedCatalog, SkipReason, Source, load,
 };
-use turul_ai_catalog_tui::{Action, Integrity, Opened, ViewState, render};
+use turul_ai_catalog_tui::{Action, Integrity, Opened, Signature, ViewState, render};
 
 const WIDTH: u16 = 220;
 const HEIGHT: u16 = 80;
@@ -391,9 +391,21 @@ fn quit_keys_end_the_session() {
 }
 
 fn artifact(body: &[u8], integrity: Integrity) -> Opened {
+    signed(body, integrity, Signature::Unsigned)
+}
+
+fn signed(body: &[u8], integrity: Integrity, signature: Signature) -> Opened {
     Opened::Artifact {
         body: body.to_vec(),
         integrity,
+        signature,
+    }
+}
+
+fn endorsed(publisher: bool) -> Signature {
+    Signature::Endorsed {
+        signer: "did:web:example.com".into(),
+        publisher,
     }
 }
 
@@ -673,4 +685,62 @@ fn a_body_that_is_not_json_is_drawn_as_text() {
     assert!(text(&formatted).contains("not json"));
     s.on_key(key(KeyCode::Char('r')), &cat);
     assert!(text(&draw(&cat, &s)).contains("not json"));
+}
+
+// #level-3-trusted-catalog: an accepted signature that covers the entry release, over bytes that
+// match the digest, names its signer, and the digest line drops "source not authenticated".
+#[test]
+fn a_signed_artifact_names_its_signer() {
+    let cat = load_fixture("ai-catalog.json");
+    let mut s = ViewState::new();
+    s.show(signed(b"{}", Integrity::Matches, endorsed(true)));
+    let all = text(&draw(&cat, &s));
+    assert!(all.contains("signed by did:web:example.com, the entry's publisher"));
+    assert!(!all.contains("source not authenticated"));
+
+    s.show(signed(b"{}", Integrity::Matches, endorsed(false)));
+    assert!(
+        text(&draw(&cat, &s)).contains("signed by did:web:example.com, not the entry's publisher")
+    );
+}
+
+// #verification-result: "Failure MUST NOT be treated as a verified endorsement." A signature is
+// never shown as relied on for bytes that do not match the digest it covers.
+#[test]
+fn a_signature_is_not_relied_on_for_bytes_that_do_not_match() {
+    let cat = load_fixture("ai-catalog.json");
+    for integrity in [
+        Integrity::Failed("digest mismatch".into()),
+        Integrity::Unchecked("entry has no digest".into()),
+    ] {
+        let mut s = ViewState::new();
+        s.show(signed(b"{}", integrity, endorsed(true)));
+        let all = text(&draw(&cat, &s));
+        assert!(!all.contains("signed by"), "{all}");
+        assert!(
+            all.contains("signature not relied on: the artifact shown does not match the digest")
+        );
+    }
+}
+
+#[test]
+fn an_unsigned_or_unaccepted_artifact_says_so() {
+    let cat = load_fixture("ai-catalog.json");
+    let mut s = ViewState::new();
+    s.show(artifact(b"{}", Integrity::Matches));
+    let all = text(&draw(&cat, &s));
+    assert!(all.contains("digest matches (source not authenticated)"));
+    assert!(all.contains("not signed"));
+
+    s.show(signed(
+        b"{}",
+        Integrity::Matches,
+        Signature::NotRelied("signature rejected: bad\u{1b}[2J".into()),
+    ));
+    let lines = draw(&cat, &s);
+    no_control_cell(&lines);
+    let all = text(&lines);
+    assert!(all.contains("digest matches (source not authenticated)"));
+    assert!(all.contains("signature not relied on: signature rejected: bad\u{FFFD}[2J"));
+    assert!(!all.contains("signed by"));
 }
