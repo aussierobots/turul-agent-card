@@ -8,8 +8,9 @@ report or a URL is drawn as `DisplayText`, and an entry's `data` is shown only a
 canonical JSON, whatever the entry `type` is.
 
 Enter on an entry opens its artifact through a function the caller supplies, and the view shows
-the retrieved text, again as `DisplayText`, with how it compares with the entry's `digest`. Esc
-returns to the list. The crate fetches nothing itself.
+the retrieved text, again as `DisplayText`, with how it compares with the entry's `digest`. JSON is
+laid out one member per line with long strings shortened; `r` shows the exact text. Esc returns to
+the list. The crate fetches nothing itself.
 
 The crate has no feature flags.
 

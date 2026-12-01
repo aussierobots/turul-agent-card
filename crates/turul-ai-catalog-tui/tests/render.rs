@@ -546,3 +546,131 @@ fn keys_scroll_an_opened_artifact() {
     s.on_key(key(KeyCode::Esc), &cat);
     assert_eq!(s.selected(&cat).map(|(_, r)| r.index), Some(0));
 }
+
+// A JSON artifact is drawn indented, one member or element per line.
+#[test]
+fn a_json_artifact_is_formatted_one_member_per_line() {
+    let cat = load_fixture("ai-catalog.json");
+    let mut s = ViewState::new();
+    s.show(artifact(
+        br#"{"name":"card","skills":[{"id":"a"},1.50,true,null],"empty":{},"none":[]}"#,
+        Integrity::Matches,
+    ));
+    let lines = draw(&cat, &s);
+    // Members by name, so `empty` precedes `name`, `none` and `skills` whatever the input order.
+    let mut after = 0;
+    for expected in [
+        r#"  "empty": {},"#,
+        r#"  "name": "card","#,
+        r#"  "none": [],"#,
+        r#"  "skills": ["#,
+        r#"    {"#,
+        r#"      "id": "a""#,
+        r#"    },"#,
+        r#"    1.50,"#,
+        r#"    true,"#,
+        r#"    null"#,
+        r#"  ]"#,
+    ] {
+        let at = lines
+            .iter()
+            .skip(after)
+            .position(|l| {
+                l.contains(&format!("│{expected}"))
+                    && l.trim_end()
+                        .trim_end_matches('│')
+                        .trim_end()
+                        .ends_with(expected)
+            })
+            .unwrap_or_else(|| panic!("missing {expected:?} after line {after}"));
+        after += at + 1;
+    }
+}
+
+// A string value of 120 characters is drawn in full; one of 121 is shortened. Member names are
+// never shortened.
+#[test]
+fn strings_over_120_characters_are_shortened() {
+    let cat = load_fixture("ai-catalog.json");
+    let name = "n".repeat(130);
+    let full = "a".repeat(120);
+    let over = "b".repeat(121);
+    let body = format!(r#"{{"full":"{full}","over":"{over}","{name}":1}}"#);
+    let mut s = ViewState::new();
+    s.show(artifact(body.as_bytes(), Integrity::Matches));
+    let all = text(&draw(&cat, &s));
+    assert!(all.contains(&format!("\"{full}\"")));
+    assert!(all.contains(&format!(
+        "\"{}…\" (121 characters; r shows all)",
+        "b".repeat(60)
+    )));
+    assert!(!all.contains(&"b".repeat(61)));
+    assert!(all.contains(&format!("\"{name}\": 1")));
+}
+
+// A long string is shortened with its length named; r shows the exact text, and r again the
+// formatted view.
+#[test]
+fn long_strings_are_shortened_and_r_shows_the_exact_text() {
+    let cat = load_fixture("ai-catalog.json");
+    let icon = "A".repeat(500);
+    let body = format!(r#"{{"icon":"data:image/svg+xml;base64,{icon}"}}"#);
+    let mut s = ViewState::new();
+    s.show(artifact(body.as_bytes(), Integrity::Matches));
+    let all = text(&draw(&cat, &s));
+    assert!(all.contains(&format!(
+        "\"data:image/svg+xml;base64,{}…\" (526 characters; r shows all)",
+        "A".repeat(34)
+    )));
+    assert!(!all.contains(&"A".repeat(100)));
+
+    assert!(matches!(
+        s.on_key(key(KeyCode::Char('r')), &cat),
+        Action::Continue
+    ));
+    let exact: String = draw(&cat, &s)
+        .iter()
+        .map(|l| l.trim_matches(|c| c == '│' || c == ' '))
+        .collect();
+    assert!(exact.contains(&body), "the exact text, wrapped");
+    assert!(text(&draw(&cat, &s)).contains("exact text"));
+
+    // Scrolled down, r returns to the top of the other view.
+    press(&mut s, &cat, KeyCode::Down, 2);
+    s.on_key(key(KeyCode::Char('r')), &cat);
+    let formatted = draw(&cat, &s);
+    assert!(text(&formatted).contains("(526 characters; r shows all)"));
+    assert!(
+        formatted
+            .iter()
+            .any(|l| l.trim_end().trim_end_matches('│').trim_end() == "│{")
+    );
+}
+
+// #embedded-content-safety: member names and strings in the formatted view are DisplayText,
+// with quotes and backslashes escaped as JSON writes them.
+#[test]
+fn formatted_json_is_display_text() {
+    let cat = load_fixture("ai-catalog.json");
+    let mut s = ViewState::new();
+    s.show(artifact(
+        br#"{"k\u001b]52;c;eA==\u0007":"v\"q\\b\u001b[2J"}"#,
+        Integrity::Matches,
+    ));
+    let lines = draw(&cat, &s);
+    no_control_cell(&lines);
+    assert!(text(&lines).contains(r#""k�]52;c;eA==�": "v\"q\\b�[2J""#));
+}
+
+// A body that is not JSON is drawn as its text in both views.
+#[test]
+fn a_body_that_is_not_json_is_drawn_as_text() {
+    let cat = load_fixture("ai-catalog.json");
+    let mut s = ViewState::new();
+    s.show(artifact(b"# Skill\n\nnot json", Integrity::Matches));
+    let formatted = draw(&cat, &s);
+    assert!(text(&formatted).contains("# Skill"));
+    assert!(text(&formatted).contains("not json"));
+    s.on_key(key(KeyCode::Char('r')), &cat);
+    assert!(text(&draw(&cat, &s)).contains("not json"));
+}

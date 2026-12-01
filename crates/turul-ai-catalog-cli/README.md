@@ -17,7 +17,7 @@ Reading commands take exactly one source: `--file PATH`, `--url URL` or `--well-
 ```sh
 turul-ai-catalog validate [--format text|json] (--file PATH | --url URL | --well-known HOST)
 turul-ai-catalog list     [--format text|json] [--identifier ID] [--version V] [--artifact-type T] [--tag TAG] SOURCE
-turul-ai-catalog view     SOURCE      # Enter opens an entry's artifact, checked against its digest; Esc returns
+turul-ai-catalog view     SOURCE      # Enter opens an entry's artifact, checked against its digest; r: exact text; Esc returns
 ```
 
 Producer commands write the catalog file named by `--file`. Nothing is written when the resulting document has an error diagnostic.

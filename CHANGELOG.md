@@ -5,6 +5,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.0.28] - 2026-12-02
+
+### Changed
+
+- `turul-ai-catalog view`: an opened agent card, server card or other JSON artifact is laid out one member per line, indented, with member names, strings and numbers in their own colours. A string longer than 120 characters (an inline icon, say) shows its start and its length. `r` switches to the exact text as retrieved and back. Members are listed by name, not in the order the document wrote them; `r` shows the original order.
+
+### Verification
+
+- Opened the GPS Trust server cards live: each shows one member per line, and the base64 icon of gps-trust-user is shortened to its first 60 characters and its length.
+
 ## [0.0.27] - 2026-12-02
 
 ### Added

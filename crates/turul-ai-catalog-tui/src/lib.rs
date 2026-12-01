@@ -7,14 +7,19 @@ use std::io::{self, IsTerminal};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use turul_ai_catalog::canonical::CanonicalError;
+use turul_ai_catalog::json::{self, Json};
 use turul_ai_catalog::model::ArtifactSource;
 use turul_ai_catalog_client::{Child, DisplayText, EntryRow, ResolvedCatalog, SkipReason};
 
 const DETAIL_HEIGHT: u16 = 12;
+/// A string longer than this many characters is shortened in the formatted artifact view.
+const LONG_STRING: usize = 120;
+/// How many leading characters of a shortened string stay visible.
+const KEPT: usize = 60;
 
 /// What the session does after a key press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +66,16 @@ pub enum Opened {
 #[derive(Clone, Debug, Default)]
 pub struct ViewState {
     selected: usize,
-    opened: Option<(Opened, u16)>,
+    opened: Option<Shown>,
+}
+
+/// An artifact shown in place of the list: how far it is scrolled, and whether its exact text
+/// or its formatted JSON is drawn.
+#[derive(Clone, Debug)]
+struct Shown {
+    opened: Opened,
+    scroll: u16,
+    raw: bool,
 }
 
 impl ViewState {
@@ -80,15 +94,19 @@ impl ViewState {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
         }
-        if let Some((opened, scroll)) = &mut self.opened {
+        if let Some(shown) = &mut self.opened {
             match key.code {
                 KeyCode::Char('q') => return Action::Quit,
                 KeyCode::Esc => self.opened = None,
-                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Char('r') => {
+                    shown.raw = !shown.raw;
+                    shown.scroll = 0;
+                }
+                KeyCode::Up | KeyCode::Char('k') => shown.scroll = shown.scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => {
-                    let last = u16::try_from(body_lines(opened).len().saturating_sub(1))
-                        .unwrap_or(u16::MAX);
-                    *scroll = (*scroll + 1).min(last);
+                    let lines = body_lines(&shown.opened, shown.raw).len();
+                    let last = u16::try_from(lines.saturating_sub(1)).unwrap_or(u16::MAX);
+                    shown.scroll = (shown.scroll + 1).min(last);
                 }
                 _ => {}
             }
@@ -118,9 +136,13 @@ impl ViewState {
         nth_row(catalog, &mut self.selected.clone())
     }
 
-    /// Shows `opened` in place of the list, scrolled to its top, until Esc.
+    /// Shows `opened` in place of the list, scrolled to its top and formatted, until Esc.
     pub fn show(&mut self, opened: Opened) {
-        self.opened = Some((opened, 0));
+        self.opened = Some(Shown {
+            opened,
+            scroll: 0,
+            raw: false,
+        });
     }
 }
 
@@ -138,16 +160,108 @@ fn nth_row<'a>(
     })
 }
 
-/// The artifact body as display lines: UTF-8 (invalid sequences as U+FFFD), split at line
-/// breaks, each line through `DisplayText`.
-fn body_lines(opened: &Opened) -> Vec<String> {
-    match opened {
-        Opened::Artifact { body, .. } => String::from_utf8_lossy(body).lines().map(shown).collect(),
-        Opened::Failed(_) => Vec::new(),
+/// The artifact body as display lines. Formatted (the default): a JSON body is drawn indented,
+/// one member or element per line, with strings longer than `LONG_STRING` characters shortened
+/// and their length named. Raw, or a body that is not JSON: its UTF-8 text (invalid sequences as
+/// U+FFFD), split at line breaks. Every document-derived string goes through `DisplayText`.
+fn body_lines(opened: &Opened, raw: bool) -> Vec<Line<'static>> {
+    let Opened::Artifact { body, .. } = opened else {
+        return Vec::new();
+    };
+    if !raw && let Ok(value) = json::read(body) {
+        let mut out = Vec::new();
+        formatted(&value, 0, Vec::new(), false, &mut out);
+        return out;
+    }
+    String::from_utf8_lossy(body)
+        .lines()
+        .map(|l| Line::raw(shown(l)))
+        .collect()
+}
+
+fn key_style() -> Style {
+    Style::new().fg(Color::Cyan)
+}
+
+fn quoted(text: &str) -> String {
+    shown(&format!(
+        "\"{}\"",
+        text.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+fn scalar(value: &Json) -> Vec<Span<'static>> {
+    match value {
+        Json::String(text) => {
+            let count = text.chars().count();
+            if count > LONG_STRING {
+                let kept: String = text.chars().take(KEPT).collect();
+                vec![
+                    Span::styled(quoted(&format!("{kept}…")), Style::new().fg(Color::Green)),
+                    Span::styled(
+                        format!(" ({count} characters; r shows all)"),
+                        Style::new().add_modifier(Modifier::DIM),
+                    ),
+                ]
+            } else {
+                vec![Span::styled(quoted(text), Style::new().fg(Color::Green))]
+            }
+        }
+        Json::Number(n) => vec![Span::styled(
+            shown(n.as_str()),
+            Style::new().fg(Color::Yellow),
+        )],
+        Json::Bool(b) => vec![Span::styled(b.to_string(), Style::new().fg(Color::Magenta))],
+        Json::Null => vec![Span::styled("null", Style::new().fg(Color::Magenta))],
+        Json::Array(_) | Json::Object(_) => Vec::new(),
     }
 }
 
-fn artifact_lines(
+/// Appends `value` as indented lines: `prefix` (a member name) leads its first line, and a comma
+/// follows its last when `comma`.
+fn formatted(
+    value: &Json,
+    depth: usize,
+    prefix: Vec<Span<'static>>,
+    comma: bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    let pad = Span::raw("  ".repeat(depth));
+    let tail = if comma { "," } else { "" };
+    let line = |mut spans: Vec<Span<'static>>, end: String| {
+        let mut all = vec![pad.clone()];
+        all.append(&mut prefix.clone());
+        all.append(&mut spans);
+        all.push(Span::raw(end));
+        Line::from(all)
+    };
+    match value {
+        Json::Array(items) if !items.is_empty() => {
+            out.push(line(Vec::new(), "[".into()));
+            for (i, item) in items.iter().enumerate() {
+                formatted(item, depth + 1, Vec::new(), i + 1 < items.len(), out);
+            }
+            out.push(Line::from(vec![pad.clone(), Span::raw(format!("]{tail}"))]));
+        }
+        Json::Object(members) if !members.is_empty() => {
+            out.push(line(Vec::new(), "{".into()));
+            let last = members.len();
+            for (i, (name, member)) in members.iter().enumerate() {
+                let key = vec![Span::styled(quoted(name), key_style()), Span::raw(": ")];
+                formatted(member, depth + 1, key, i + 1 < last, out);
+            }
+            out.push(Line::from(vec![
+                pad.clone(),
+                Span::raw(format!("}}{tail}")),
+            ]));
+        }
+        Json::Array(_) => out.push(line(Vec::new(), format!("[]{tail}"))),
+        Json::Object(_) => out.push(line(Vec::new(), format!("{{}}{tail}"))),
+        _ => out.push(line(scalar(value), tail.to_string())),
+    }
+}
+
+fn artifact_header(
     selected: Option<(&ResolvedCatalog, &EntryRow)>,
     opened: &Opened,
 ) -> Vec<Line<'static>> {
@@ -173,8 +287,6 @@ fn artifact_lines(
         },
         Style::new().add_modifier(Modifier::BOLD),
     ));
-    lines.push(Line::raw(String::new()));
-    lines.extend(body_lines(opened).into_iter().map(Line::raw));
     lines
 }
 
@@ -320,22 +432,25 @@ fn detail_lines(node: &ResolvedCatalog, row: &EntryRow) -> Vec<Line<'static>> {
 ///
 /// Reads only its arguments: the same catalog and state always draw the same buffer.
 pub fn render(catalog: &ResolvedCatalog, state: &ViewState, frame: &mut Frame) {
-    if let Some((opened, scroll)) = &state.opened {
-        let mut lines = artifact_lines(state.selected(catalog), opened);
+    if let Some(view) = &state.opened {
         // The header lines stay; the scroll moves the body.
-        let header = lines.len() - body_lines(opened).len();
-        let body = lines.split_off(header);
+        let header = artifact_header(state.selected(catalog), &view.opened);
         let [head_area, body_area] = Layout::vertical([
-            Constraint::Length(u16::try_from(header).unwrap_or(u16::MAX)),
+            Constraint::Length(u16::try_from(header.len()).unwrap_or(u16::MAX)),
             Constraint::Min(1),
         ])
         .areas(frame.area());
-        frame.render_widget(Paragraph::new(lines), head_area);
+        let title = if view.raw {
+            "artifact, exact text (Esc: back, r: formatted)"
+        } else {
+            "artifact (Esc: back, r: exact text)"
+        };
+        frame.render_widget(Paragraph::new(header), head_area);
         frame.render_widget(
-            Paragraph::new(body)
+            Paragraph::new(body_lines(&view.opened, view.raw))
                 .wrap(Wrap { trim: false })
-                .scroll((*scroll, 0))
-                .block(Block::bordered().title("artifact (Esc: back)")),
+                .scroll((view.scroll, 0))
+                .block(Block::bordered().title(title)),
             body_area,
         );
         return;
